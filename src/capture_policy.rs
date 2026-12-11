@@ -10,6 +10,12 @@
 //! Times are in the capture clock's 100 ns units.
 
 pub const HNS_PER_SEC: i64 = 10_000_000;
+/// Settle for follow-focus monitor switches: much shorter than `SETTLE`
+/// (which guards fullscreen/backend thrash) because a monitor change is a
+/// deliberate user move, and every extra 100 ms is footage captured from the
+/// wrong monitor at the head of the next clip. ~333 ms still filters out
+/// accidental alt-tab grazes across displays.
+pub const FOLLOW_SETTLE: i64 = HNS_PER_SEC / 3;
 /// A new front window must stay the same this long before the capture follows it. Toggling
 /// fullscreen destroys and recreates the game window and may switch the display mode.
 pub const SETTLE: i64 = HNS_PER_SEC;
@@ -212,7 +218,7 @@ impl CaptureWatch {
                 m if m == self.captured_monitor => self.pending_monitor = None,
                 m => {
                     match self.pending_monitor {
-                        Some((seen, since)) if seen == m && now - since >= SETTLE => {
+                        Some((seen, since)) if seen == m && now - since >= FOLLOW_SETTLE => {
                             self.pending_monitor = None;
                             return Some(Action::SwitchMonitor(m));
                         }
@@ -589,6 +595,24 @@ mod tests {
         w.follow_focus(false, 100);
         let on200 = Front { monitor: 200, ..DESKTOP };
         assert!(run(&mut w, on200, 0, 30 * S, true).is_empty());
+    }
+
+    #[test]
+    fn follow_focus_settles_faster_than_backend_switches() {
+        let mut w = CaptureWatch::new(0);
+        w.follow_focus(true, 100);
+        let on100 = Front { monitor: 100, ..DESKTOP };
+        let on200 = Front { monitor: 200, ..DESKTOP };
+        run(&mut w, on100, 0, 5 * S, true);
+        // First sighting of the other monitor: pending.
+        assert_eq!(w.check(5 * S, on200, ACTIVE), None);
+        // ~167 ms later: still below FOLLOW_SETTLE.
+        assert_eq!(w.check(5 * S + HNS_PER_SEC / 6, on200, ACTIVE), None);
+        // ~500 ms: past FOLLOW_SETTLE (but well under the 1 s backend SETTLE).
+        assert_eq!(
+            w.check(5 * S + HNS_PER_SEC / 2, on200, ACTIVE),
+            Some(Action::SwitchMonitor(200))
+        );
     }
 
     #[test]

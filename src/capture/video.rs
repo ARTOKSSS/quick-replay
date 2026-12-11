@@ -742,6 +742,10 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
     let mut current_time = 0i64;
     let mut watch = CaptureWatch::new(started);
     watch.follow_focus(s.follow_focus, s.monitor);
+    // With follow-focus on, poll the foreground window four times faster so
+    // a monitor switch is seen (and settled) sooner; the check is two native
+    // calls plus a cached OpenGL lookup, cheap at 4 Hz.
+    let check_interval = if s.follow_focus { HNS_PER_SEC / 4 } else { FULLSCREEN_CHECK };
     let mut opengl_cache = (0isize, false);
     let mut recovery = DuplicationRecovery::default();
     let mut last_reopen_try = i64::MIN / 2;
@@ -846,7 +850,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                 }
             }
 
-            if target - last_fullscreen_check >= FULLSCREEN_CHECK {
+            if target - last_fullscreen_check >= check_interval {
                 last_fullscreen_check = target;
                 let front = front_window(s.monitor, &mut opengl_cache);
                 if s.windowed_cap {
