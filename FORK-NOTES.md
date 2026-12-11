@@ -35,3 +35,6 @@ unsigned (no Authenticode); locally built files carry no MOTW, and the
 installed copy was hash-verified against the release SHA256SUMS approach
 used for stock builds. For redistribution, expect the usual SmartScreen
 "unknown publisher" prompt.
+
+Fork build: see .github/workflows/release.yml (tag v*).
+
