@@ -138,6 +138,22 @@ pub fn window_uses_opengl(hwnd: isize) -> Option<bool> {
     }
 }
 
+/// Handle of the monitor the foreground window is on (0 when there is no
+/// foreground window). Unlike `foreground_on` this does not filter by the
+/// captured monitor or by window class: follow-focus needs the raw answer
+/// for every window, desktop shell windows included.
+pub fn foreground_monitor() -> isize {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return 0;
+        }
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).0 as isize
+    }
+}
+
 /// The configured monitor, falling back to the primary one when it's gone or not set.
 pub fn find(name: &str) -> Option<Monitor> {
     let all = list();

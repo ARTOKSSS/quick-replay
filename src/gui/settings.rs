@@ -310,13 +310,21 @@ fn video_section(ui: &mut Ui, video: &mut Video, monitors: &[Monitor]) {
                 .enumerate()
                 .find(|(_, m)| m.name == video.monitor)
                 .map_or_else(|| "Primary monitor".to_string(), |(i, m)| m.label(i));
-            ComboBox::from_id_salt("monitor").selected_text(selected).width(240.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut video.monitor, String::new(), "Primary monitor");
-                for (i, m) in monitors.iter().enumerate() {
-                    ui.selectable_value(&mut video.monitor, m.name.clone(), m.label(i));
-                }
+            ui.add_enabled_ui(!video.follow_focus, |ui| {
+                ComboBox::from_id_salt("monitor").selected_text(selected).width(240.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut video.monitor, String::new(), "Primary monitor");
+                    for (i, m) in monitors.iter().enumerate() {
+                        ui.selectable_value(&mut video.monitor, m.name.clone(), m.label(i));
+                    }
+                });
             });
         });
+        setting_row(
+            ui,
+            "Follow focused monitor",
+            "Capture switches to the monitor with keyboard focus.",
+            |ui| toggle(ui, &mut video.follow_focus),
+        );
         setting_row(ui, "Resolution", "Lower resolutions make smaller files. Never upscales.", |ui| {
             ComboBox::from_id_salt("resolution").selected_text(video.resolution.label()).show_ui(ui, |ui| {
                 for r in Resolution::ALL {

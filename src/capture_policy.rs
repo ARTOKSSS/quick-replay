@@ -57,6 +57,9 @@ pub struct Front {
     pub fullscreen: bool,
     /// The foreground app renders with OpenGL.
     pub opengl: bool,
+    /// Handle of the monitor the foreground window is on (0 when there is none).
+    /// Used by follow-focus switching; 0 also means "unknown" in older callers.
+    pub monitor: isize,
 }
 
 impl Front {
@@ -75,6 +78,10 @@ pub enum Action {
     Refresh(Reason),
     /// Change backends (also a fresh session).
     Switch(Backend, Reason),
+    /// Move the capture to another monitor (the focused window's monitor),
+    /// reopening the session there; backend and encoder are unchanged unless
+    /// the policy asks for a backend change on a later check.
+    SwitchMonitor(isize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +92,8 @@ pub enum Reason {
     Settled,
     /// No pictures while a fullscreen app is in front and the user is active.
     Stalled,
+    /// The focused window settled on another monitor (follow-focus).
+    MonitorChanged,
 }
 
 impl std::fmt::Display for Reason {
@@ -93,6 +102,7 @@ impl std::fmt::Display for Reason {
             Reason::FullscreenChanged => "fullscreen changed",
             Reason::Settled => "fullscreen change settled",
             Reason::Stalled => "no new pictures from a fullscreen app",
+            Reason::MonitorChanged => "focused monitor changed",
         })
     }
 }
@@ -109,6 +119,12 @@ pub struct CaptureWatch {
     stall_backoff: i64,
     duplication_blocked_until: i64,
     duplication_retry: i64,
+    /// Follow-focus: move the capture to the foreground window's monitor.
+    follow: bool,
+    /// Monitor currently being captured (handle, 0 = not chosen yet).
+    captured_monitor: isize,
+    /// A different monitor was seen in front, and when it was first seen.
+    pending_monitor: Option<(isize, i64)>,
 }
 
 impl CaptureWatch {
@@ -123,7 +139,19 @@ impl CaptureWatch {
             stall_backoff: STALL_BACKOFF_MIN,
             duplication_blocked_until: i64::MIN,
             duplication_retry: DUPLICATION_RETRY_MIN,
+            follow: false,
+            captured_monitor: 0,
+            pending_monitor: None,
         }
+    }
+
+    /// Enables (or disables) follow-focus capture on `captured` (the monitor
+    /// the caller is currently capturing). Turning it off mid-run also drops
+    /// any pending switch.
+    pub fn follow_focus(&mut self, enabled: bool, captured: isize) {
+        self.follow = enabled;
+        self.captured_monitor = captured;
+        self.pending_monitor = None;
     }
 
     #[cfg(test)]
@@ -153,6 +181,13 @@ impl CaptureWatch {
                 self.duplication_blocked_until = now + self.duplication_retry;
                 self.duplication_retry = (self.duplication_retry * 2).min(DUPLICATION_RETRY_MAX);
             }
+            Action::SwitchMonitor(monitor) if ok => {
+                self.captured_monitor = monitor;
+                self.pending_monitor = None;
+            }
+            Action::SwitchMonitor(_) => {
+                self.pending_monitor = None;
+            }
             _ => {}
         }
         // A fresh session gets the full stall window before it is judged.
@@ -167,6 +202,28 @@ impl CaptureWatch {
 
     /// Called about once a second with what is in front and how long the user has been idle.
     pub fn check(&mut self, now: i64, front: Front, input_idle_ms: u32) -> Option<Action> {
+        // Follow-focus first: while the foreground window sits on another
+        // monitor, the front facts (fullscreen/opengl) describe that monitor,
+        // not the captured one, so backend decisions wait until the move has
+        // settled (or the focus comes back).
+        if self.follow && self.captured_monitor != 0 {
+            match front.monitor {
+                0 => self.pending_monitor = None,
+                m if m == self.captured_monitor => self.pending_monitor = None,
+                m => {
+                    match self.pending_monitor {
+                        Some((seen, since)) if seen == m && now - since >= SETTLE => {
+                            self.pending_monitor = None;
+                            return Some(Action::SwitchMonitor(m));
+                        }
+                        Some((seen, _)) if seen == m => {}
+                        _ => self.pending_monitor = Some((m, now)),
+                    }
+                    return None;
+                }
+            }
+        }
+
         let Some(applied) = self.applied else {
             // First look: just pick the right backend, no refresh of a session that just started.
             self.applied = Some(front);
@@ -441,10 +498,10 @@ mod tests {
     use super::*;
 
     const S: i64 = HNS_PER_SEC;
-    const DESKTOP: Front = Front { hwnd: 1, fullscreen: false, opengl: false };
-    const MC_WINDOWED: Front = Front { hwnd: 10, fullscreen: false, opengl: true };
-    const MC_FULLSCREEN: Front = Front { hwnd: 11, fullscreen: true, opengl: true };
-    const D3D_FULLSCREEN: Front = Front { hwnd: 20, fullscreen: true, opengl: false };
+    const DESKTOP: Front = Front { hwnd: 1, fullscreen: false, opengl: false, monitor: 0 };
+    const MC_WINDOWED: Front = Front { hwnd: 10, fullscreen: false, opengl: true, monitor: 0 };
+    const MC_FULLSCREEN: Front = Front { hwnd: 11, fullscreen: true, opengl: true, monitor: 0 };
+    const D3D_FULLSCREEN: Front = Front { hwnd: 20, fullscreen: true, opengl: false, monitor: 0 };
     const ACTIVE: u32 = 100;
     const IDLE: u32 = 10 * 60 * 1000;
 
@@ -497,6 +554,41 @@ mod tests {
         // One sample of a transient window, then back.
         assert_eq!(w.check(5 * S, MC_FULLSCREEN, ACTIVE), None);
         assert!(run(&mut w, MC_WINDOWED, 6 * S, 20 * S, true).is_empty());
+    }
+
+    #[test]
+    fn follow_focus_switches_after_settle_and_back() {
+        let mut w = CaptureWatch::new(0);
+        w.follow_focus(true, 100);
+        let on100 = Front { monitor: 100, ..DESKTOP };
+        let on200 = Front { monitor: 200, ..DESKTOP };
+        assert!(run(&mut w, on100, 0, 10 * S, true).is_empty());
+        // Focus settles on monitor 200: switch after SETTLE, then quiet.
+        let actions = run(&mut w, on200, 10 * S, 30 * S, true);
+        assert_eq!(actions, vec![(11 * S, Action::SwitchMonitor(200))]);
+        // Focus comes back to 100: switch back the same way.
+        let actions = run(&mut w, on100, 30 * S, 50 * S, true);
+        assert_eq!(actions, vec![(31 * S, Action::SwitchMonitor(100))]);
+    }
+
+    #[test]
+    fn follow_focus_ignores_monitor_bounce() {
+        let mut w = CaptureWatch::new(0);
+        w.follow_focus(true, 100);
+        let on100 = Front { monitor: 100, ..DESKTOP };
+        let on200 = Front { monitor: 200, ..DESKTOP };
+        run(&mut w, on100, 0, 5 * S, true);
+        // One sample on the other monitor, then back: never settles.
+        assert_eq!(w.check(5 * S, on200, ACTIVE), None);
+        assert!(run(&mut w, on100, 6 * S, 20 * S, true).is_empty());
+    }
+
+    #[test]
+    fn no_follow_focus_never_switches_monitor() {
+        let mut w = CaptureWatch::new(0);
+        w.follow_focus(false, 100);
+        let on200 = Front { monitor: 200, ..DESKTOP };
+        assert!(run(&mut w, on200, 0, 30 * S, true).is_empty());
     }
 
     #[test]

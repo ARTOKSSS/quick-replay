@@ -178,16 +178,28 @@ impl Source {
 /// one can't be created, the source stays a released duplication (`is_closed`), which the caller
 /// keeps reopening with backoff instead of falling back to WGC. Everything else opens the new
 /// session first and keeps the old one when that fails.
-fn reopen(s: &mut State, backend: Backend) -> Result<(), String> {
+fn reopen(s: &mut State, backend: Backend, monitor: isize) -> Result<(), String> {
     let (old_w, old_h) = s.capture.size();
-    match (reopen_order(s.capture.backend(), backend), &mut s.capture) {
-        (ReopenOrder::ReleaseOldFirst, Source::Duplication(dd)) => dd.restart(&s.gpu).map_err(|e| e.to_string())?,
-        _ => {
-            let fresh = Source::open(&s.gpu, backend, s.monitor, s.cursor, s.fps).map_err(|e| e.to_string())?;
-            // Stop the old session's callback before its objects are freed.
-            s.capture.shutdown();
-            s.capture = fresh;
+    let old_monitor = s.monitor;
+    // The in-place duplication restart only works on the same monitor; a
+    // monitor switch always opens the new session first, then drops the old.
+    let restart_in_place = monitor == s.monitor
+        && matches!(reopen_order(s.capture.backend(), backend), ReopenOrder::ReleaseOldFirst)
+        && matches!(s.capture, Source::Duplication(_));
+    if restart_in_place {
+        match &mut s.capture {
+            Source::Duplication(dd) => dd.restart(&s.gpu).map_err(|e| e.to_string())?,
+            _ => unreachable!("restart_in_place is only set for duplication sources"),
         }
+    } else {
+        let fresh = Source::open(&s.gpu, backend, monitor, s.cursor, s.fps).map_err(|e| e.to_string())?;
+        // Stop the old session's callback before its objects are freed.
+        s.capture.shutdown();
+        s.capture = fresh;
+        s.monitor = monitor;
+    }
+    if monitor != old_monitor {
+        log::info!("capture moved to monitor {monitor:#x} (was {old_monitor:#x})");
     }
     let (new_w, new_h) = s.capture.size();
     if (old_w, old_h) != (new_w, new_h) {
@@ -233,7 +245,7 @@ fn front_window(monitor: isize, opengl_cache: &mut (isize, bool)) -> Front {
     } else {
         false
     };
-    Front { hwnd, fullscreen, opengl }
+    Front { hwnd, fullscreen, opengl, monitor: crate::win::monitors::foreground_monitor() }
 }
 
 struct State {
@@ -245,6 +257,7 @@ struct State {
     height: u32,
     fps: u32,
     monitor: isize,
+    follow_focus: bool,
     cursor: bool,
     /// Cap non-fullscreen content at WINDOWED_FPS.
     windowed_cap: bool,
@@ -305,6 +318,7 @@ fn init(settings: &config::Video) -> Result<State, String> {
         height,
         fps,
         monitor: monitor.handle,
+        follow_focus: settings.follow_focus,
         cursor: settings.capture_cursor,
         windowed_cap,
         bitrate_kbps,
@@ -727,6 +741,7 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
     let mut current_submitted = false;
     let mut current_time = 0i64;
     let mut watch = CaptureWatch::new(started);
+    watch.follow_focus(s.follow_focus, s.monitor);
     let mut opengl_cache = (0isize, false);
     let mut recovery = DuplicationRecovery::default();
     let mut last_reopen_try = i64::MIN / 2;
@@ -764,7 +779,8 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                         log::warn!("screen capture closed again right after reopening");
                         return Err("the captured monitor was disconnected".into());
                     }
-                    if let Err(err) = reopen(&mut s, Backend::Wgc) {
+                    let here = s.monitor;
+                    if let Err(err) = reopen(&mut s, Backend::Wgc, here) {
                         log::warn!("screen capture closed and could not be reopened: {err}");
                         return Err("the captured monitor was disconnected".into());
                     }
@@ -784,7 +800,8 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                         log_recovery(note, cause.as_deref());
                     }
                     if step.try_now {
-                        match reopen(&mut s, Backend::Duplication) {
+                        let here = s.monitor;
+                        match reopen(&mut s, Backend::Duplication, here) {
                             Ok(()) => {
                                 if let Some(note) = recovery.reopened(target) {
                                     log_recovery(note, None);
@@ -810,7 +827,8 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
             if !stop.load(Ordering::Relaxed) && shared.take_capture_refresh() {
                 let backend = s.capture.backend();
                 if external_refresh_needed(backend) {
-                    match reopen(&mut s, backend) {
+                    let here = s.monitor;
+                    match reopen(&mut s, backend, here) {
                         Ok(()) => {
                             black_since = None;
                             pending_key = true;
@@ -835,12 +853,17 @@ fn run(mut s: State, clock: Clock, shared: &Shared, stop: &AtomicBool) -> Result
                     full_rate = front.fullscreen;
                 }
                 if let Some(action) = watch.check(target, front, crate::win::input_idle_ms()) {
-                    let (backend, reason) = match action {
-                        Action::Switch(backend, reason) => (backend, reason),
-                        Action::Refresh(reason) => (s.capture.backend(), reason),
+                    let (backend, reason, target_monitor) = match action {
+                        Action::Switch(backend, reason) => (backend, reason, s.monitor),
+                        Action::Refresh(reason) => (s.capture.backend(), reason, s.monitor),
+                        Action::SwitchMonitor(monitor) => (
+                            s.capture.backend(),
+                            crate::capture_policy::Reason::MonitorChanged,
+                            monitor,
+                        ),
                     };
                     let from = s.capture.backend();
-                    match reopen(&mut s, backend) {
+                    match reopen(&mut s, backend, target_monitor) {
                         Ok(()) => {
                             log::info!("screen capture {from:?} -> {backend:?} ({reason}; front window {front:?})");
                             watch.applied(action, true, target);

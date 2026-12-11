@@ -231,6 +231,12 @@ pub struct Video {
     /// Opt-in GPU saver: games and fullscreen video keep the full frame rate, everything else is
     /// capped at 30 fps. Off by default (desktop apps get the full frame rate too).
     pub full_rate_only_fullscreen: bool,
+    /// Follow the focused window's monitor: when the foreground window moves to
+    /// another display (and stays there briefly), the capture session reopens
+    /// on that monitor. The encoder and replay buffer carry over; a new key
+    /// frame starts the new monitor's footage. Off by default (the `monitor`
+    /// above is then the one fixed capture target).
+    pub follow_focus: bool,
 }
 
 impl Default for Video {
@@ -244,6 +250,7 @@ impl Default for Video {
             custom_bitrate_kbps: 15_000,
             capture_cursor: true,
             full_rate_only_fullscreen: false,
+            follow_focus: false,
         }
     }
 }
